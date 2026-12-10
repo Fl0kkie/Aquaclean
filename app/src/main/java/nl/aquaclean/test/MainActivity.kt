@@ -314,13 +314,18 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun writeNoResponse(g: BluetoothGatt, bytes: ByteArray) {
-        val c = writeChar ?: return
-        if (Build.VERSION.SDK_INT >= 33) {
+    /**
+     * Schrijft één klein stukje (ten hoogste chunkSize bytes) zonder bevestiging.
+     * Geeft true terug als de opdracht is geaccepteerd.
+     */
+    private fun writeChunk(g: BluetoothGatt, bytes: ByteArray): Boolean {
+        val c = writeChar ?: return false
+        return if (Build.VERSION.SDK_INT >= 33) {
             val rc = g.writeCharacteristic(c, bytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
             if (rc != BluetoothStatusCodes.SUCCESS) {
                 log("[handshake] let op: schrijven (${bytes.size} bytes) gaf code $rc, geen SUCCESS")
             }
+            rc == BluetoothStatusCodes.SUCCESS
         } else {
             @Suppress("DEPRECATION")
             c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
@@ -329,6 +334,24 @@ class MainActivity : Activity() {
             @Suppress("DEPRECATION")
             val ok = g.writeCharacteristic(c)
             if (!ok) log("[handshake] let op: schrijven (${bytes.size} bytes) gaf false terug")
+            ok
+        }
+    }
+
+    /**
+     * Knipt een volledig ATT-frame op in stukjes van ten hoogste 20 bytes en
+     * schrijft ze één voor één, zoals de officiële bridge (BluetoothLeConnector.py,
+     * regel ~683-700: chunk_size=20, response=False) ook doet. De wc plakt de
+     * stukjes zelf weer aan elkaar via de 0x00...0x00-COBS-afbakening.
+     */
+    private suspend fun writeNoResponse(g: BluetoothGatt, bytes: ByteArray) {
+        val chunkSize = 20
+        var off = 0
+        while (off < bytes.size) {
+            val end = minOf(off + chunkSize, bytes.size)
+            writeChunk(g, bytes.copyOfRange(off, end))
+            off = end
+            if (off < bytes.size) kotlinx.coroutines.delay(20) // ruimte voor de BLE-stack tussen writes
         }
     }
 
