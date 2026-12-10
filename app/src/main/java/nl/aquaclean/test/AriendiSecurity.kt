@@ -375,7 +375,9 @@ class AriendiSecurity {
         val authKey = hkdfSha256(aquacleanBridgeId, nonce1, 16)
 
         val kpg = KeyPairGenerator.getInstance("XDH")
-        kpg.initialize(NamedParameterSpec.X25519)
+        // Android's XDH-implementatie ondersteunt initialize(AlgorithmParameterSpec)
+        // niet; hier moet de sleutelgrootte in bits worden gegeven (255 = X25519).
+        kpg.initialize(255)
         val kp = kpg.generateKeyPair()
         val clientPublic = xecPublicKeyToRaw(kp.public)
         val clientCmac = aesCmac(authKey, clientPublic)
