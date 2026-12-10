@@ -258,12 +258,22 @@ class MainActivity : Activity() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             log("[handshake] Verbindingsstatus: status=$status nieuw=$newState")
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                log("[handshake] Verbonden, services ophalen...")
-                g.discoverServices()
+                log("[handshake] Verbonden, MTU opvragen...")
+                // Standaard-MTU geeft maar 20 bruikbare bytes per schrijfactie;
+                // het KE-verzoek is ~55 bytes en zou anders stil worden afgekapt.
+                if (!g.requestMtu(185)) {
+                    log("[handshake] requestMtu afgewezen, toch proberen services op te halen...")
+                    g.discoverServices()
+                }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 log("[handshake] Verbinding verbroken.")
                 g.close()
             }
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            log("[handshake] MTU onderhandeld: mtu=$mtu status=$status. Services ophalen...")
+            g.discoverServices()
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
@@ -307,14 +317,18 @@ class MainActivity : Activity() {
     private fun writeNoResponse(g: BluetoothGatt, bytes: ByteArray) {
         val c = writeChar ?: return
         if (Build.VERSION.SDK_INT >= 33) {
-            g.writeCharacteristic(c, bytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+            val rc = g.writeCharacteristic(c, bytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+            if (rc != BluetoothStatusCodes.SUCCESS) {
+                log("[handshake] let op: schrijven (${bytes.size} bytes) gaf code $rc, geen SUCCESS")
+            }
         } else {
             @Suppress("DEPRECATION")
             c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
             @Suppress("DEPRECATION")
             c.value = bytes
             @Suppress("DEPRECATION")
-            g.writeCharacteristic(c)
+            val ok = g.writeCharacteristic(c)
+            if (!ok) log("[handshake] let op: schrijven (${bytes.size} bytes) gaf false terug")
         }
     }
 
