@@ -22,6 +22,11 @@ import android.widget.TextView
 import android.widget.Toast
 import java.util.ArrayDeque
 import java.util.UUID
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 @SuppressLint("MissingPermission")
 class MainActivity : Activity() {
@@ -33,6 +38,13 @@ class MainActivity : Activity() {
     private var scanner: BluetoothLeScanner? = null
     private var gatt: BluetoothGatt? = null
 
+    // --- apart pad voor de eenmalige handshake-test (versie 0.3) ---
+    private var handshakeMode = false
+    private var handshakeGatt: BluetoothGatt? = null
+    private var writeChar: BluetoothGattCharacteristic? = null
+    private val security = AriendiSecurity()
+    private val scope = CoroutineScope(Dispatchers.Main + Job())
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -41,8 +53,12 @@ class MainActivity : Activity() {
             setPadding(32, 96, 32, 32)
         }
         val scanBtn = Button(this).apply {
-            text = "Scan en verbind"
-            setOnClickListener { startScan() }
+            text = "Scan en verbind (alleen lezen)"
+            setOnClickListener { handshakeMode = false; startScan() }
+        }
+        val handshakeBtn = Button(this).apply {
+            text = "Handshake-test (1x, daarna loskoppelen)"
+            setOnClickListener { handshakeMode = true; startScan() }
         }
         val copyBtn = Button(this).apply {
             text = "Kopieer log"
@@ -60,6 +76,7 @@ class MainActivity : Activity() {
         scroll = ScrollView(this).apply { addView(logView) }
 
         root.addView(scanBtn)
+        root.addView(handshakeBtn)
         root.addView(copyBtn)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
@@ -114,7 +131,13 @@ class MainActivity : Activity() {
             handler.removeCallbacksAndMessages(null)
             log("Gevonden: ${r.device.address} rssi=${r.rssi} naam=${r.scanRecord?.deviceName}")
             log("Verbinden...")
-            gatt = r.device.connectGatt(this@MainActivity, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+            if (handshakeMode) {
+                security.reset()
+                handshakeGatt?.close()
+                handshakeGatt = r.device.connectGatt(this@MainActivity, false, handshakeGattCb, BluetoothDevice.TRANSPORT_LE)
+            } else {
+                gatt = r.device.connectGatt(this@MainActivity, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+            }
         }
         override fun onScanFailed(errorCode: Int) = log("Scan mislukt: code $errorCode")
     }
@@ -225,8 +248,97 @@ class MainActivity : Activity() {
         return out.joinToString(",")
     }
 
+    // -------------------------------------------------------------------
+    // Apart pad: eenmalige Arendi-handshake, daarna meteen loskoppelen.
+    // Er wordt na de handshake niets anders verstuurd (geen inventory,
+    // geen capabilities, geen douche-commando's).
+    // -------------------------------------------------------------------
+
+    private val handshakeGattCb = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            log("[handshake] Verbindingsstatus: status=$status nieuw=$newState")
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                log("[handshake] Verbonden, services ophalen...")
+                g.discoverServices()
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                log("[handshake] Verbinding verbroken.")
+                g.close()
+            }
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            val svc = g.getService(UUID.fromString("0000fd48-0000-1000-8000-00805f9b34fb"))
+            val wc = svc?.getCharacteristic(UUID.fromString("559eb001-2390-11e8-b467-0ed5f89f718b"))
+            val nc = svc?.getCharacteristic(UUID.fromString("559eb002-2390-11e8-b467-0ed5f89f718b"))
+            val desc = nc?.getDescriptor(UUID.fromString("00002902-0000-1000-8000-00805f9b34fb"))
+            if (wc == null || nc == null || desc == null) {
+                log("[handshake] Vereiste characteristics ontbreken, afbreken.")
+                g.disconnect()
+                return
+            }
+            writeChar = wc
+            g.setCharacteristicNotification(nc, true)
+            @Suppress("DEPRECATION")
+            desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            @Suppress("DEPRECATION")
+            if (!g.writeDescriptor(desc)) {
+                log("[handshake] Notify aanzetten niet gelukt, afbreken.")
+                g.disconnect()
+            }
+            // runHandshake() start zodra onDescriptorWrite bevestigt dat notify aanstaat.
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
+            log("[handshake] Notify aangezet, status=$status. Handshake starten...")
+            runHandshake(g)
+        }
+
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
+            security.feedAttBytes(c.value ?: ByteArray(0))
+        }
+
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
+            // alleen voor logging/foutopsporing; de handshake wacht op notify-antwoorden
+        }
+    }
+
+    private fun writeNoResponse(g: BluetoothGatt, bytes: ByteArray) {
+        val c = writeChar ?: return
+        if (Build.VERSION.SDK_INT >= 33) {
+            g.writeCharacteristic(c, bytes, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+        } else {
+            @Suppress("DEPRECATION")
+            c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            @Suppress("DEPRECATION")
+            c.value = bytes
+            @Suppress("DEPRECATION")
+            g.writeCharacteristic(c)
+        }
+    }
+
+    private fun runHandshake(g: BluetoothGatt) {
+        scope.launch {
+            try {
+                security.performHandshake(
+                    sendFn = { bytes -> writeNoResponse(g, bytes) },
+                    log = { msg -> log("[handshake] $msg") }
+                )
+                log("[handshake] GESLAAGD. Sessiesleutels zijn afgeleid en er is verder niets naar de wc gestuurd.")
+            } catch (e: Exception) {
+                log("[handshake] MISLUKT: ${e.message}")
+            } finally {
+                log("[handshake] Loskoppelen (eenmalige test, geen herhaling).")
+                handler.postDelayed({ g.disconnect() }, 300)
+            }
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         gatt?.close()
+        handshakeGatt?.close()
+        scope.cancel()
     }
 }
