@@ -15,6 +15,7 @@ import java.security.KeyFactory
 import java.security.PublicKey
 import java.security.spec.NamedParameterSpec
 import java.security.spec.XECPublicKeySpec
+import java.security.spec.X509EncodedKeySpec
 import java.math.BigInteger
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
@@ -434,13 +435,25 @@ private fun xecPublicKeyToRaw(pub: PublicKey): ByteArray {
     return raw
 }
 
-/** Omgekeerde van xecPublicKeyToRaw: 32 ruwe little-endian bytes terug naar een PublicKey. */
+// Vaste X.509 SubjectPublicKeyInfo-kop voor een ruwe X25519-sleutel (RFC 8410,
+// OID 1.3.101.110): SEQUENCE { SEQUENCE { OID }, BIT STRING (32 bytes) }.
+private val X25519_X509_HEADER = byteArrayOf(
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x03, 0x21, 0x00
+)
+
+/**
+ * Omgekeerde van xecPublicKeyToRaw: 32 ruwe little-endian bytes terug naar een
+ * PublicKey. Dit gaat via X509EncodedKeySpec in plaats van XECPublicKeySpec,
+ * want op sommige Android-toestellen (desugaring van de nieuwere
+ * java.security.spec-klassen bij minSdk < 33) levert XECPublicKeySpec twee
+ * niet-identieke klassen met dezelfde naam op, wat een ClassCastException-
+ * achtige fout geeft ("Must use XECPublicKeySpec... was XECPublicKeySpec").
+ * X509EncodedKeySpec is al veel langer onderdeel van Android en heeft dat
+ * probleem niet.
+ */
 private fun rawToXecPublicKey(raw: ByteArray): PublicKey {
+    require(raw.size == 32) { "X25519 publieke sleutel moet 32 bytes zijn" }
     val kf = KeyFactory.getInstance("XDH")
-    // RFC 7748: bij het decoderen wordt het meest significante bit genegeerd.
-    val masked = raw.copyOf()
-    masked[31] = (masked[31].toInt() and 0x7F).toByte()
-    val u = BigInteger(1, masked.reversedArray())
-    val spec = XECPublicKeySpec(NamedParameterSpec.X25519, u)
-    return kf.generatePublic(spec)
+    val der = X25519_X509_HEADER + raw
+    return kf.generatePublic(X509EncodedKeySpec(der))
 }
