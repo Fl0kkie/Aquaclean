@@ -40,6 +40,7 @@ class MainActivity : Activity() {
 
     // --- apart pad voor de eenmalige handshake-test (versie 0.3) ---
     private var handshakeMode = false
+    private var doShowerToggle = false // true = ook echt de douche aan/uit schakelen
     private var handshakeGatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
     private val security = AriendiSecurity()
@@ -54,11 +55,15 @@ class MainActivity : Activity() {
         }
         val scanBtn = Button(this).apply {
             text = "Scan en verbind (alleen lezen)"
-            setOnClickListener { handshakeMode = false; startScan() }
+            setOnClickListener { handshakeMode = false; doShowerToggle = false; startScan() }
         }
         val handshakeBtn = Button(this).apply {
             text = "Handshake-test (1x, daarna loskoppelen)"
-            setOnClickListener { handshakeMode = true; startScan() }
+            setOnClickListener { handshakeMode = true; doShowerToggle = false; startScan() }
+        }
+        val toggleBtn = Button(this).apply {
+            text = "Douchestatus lezen + AAN/UIT schakelen (schrijft naar de wc!)"
+            setOnClickListener { handshakeMode = true; doShowerToggle = true; startScan() }
         }
         val copyBtn = Button(this).apply {
             text = "Kopieer log"
@@ -77,6 +82,7 @@ class MainActivity : Activity() {
 
         root.addView(scanBtn)
         root.addView(handshakeBtn)
+        root.addView(toggleBtn)
         root.addView(copyBtn)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
@@ -364,7 +370,12 @@ class MainActivity : Activity() {
                 )
                 log("[handshake] GESLAAGD. Sessiesleutels zijn afgeleid.")
                 runCapabilitiesAndEventStorage(g)
-                log("[handshake] Klaar. Er is nog steeds niets naar de douche zelf gestuurd.")
+                if (doShowerToggle) {
+                    log("[shower] Status lezen en eenmalig aan/uit schakelen...")
+                    runShowerToggleTest(g)
+                } else {
+                    log("[handshake] Klaar. Er is nog steeds niets naar de douche zelf gestuurd.")
+                }
             } catch (e: Exception) {
                 log("[handshake] MISLUKT: ${e.message}")
             } finally {
@@ -428,6 +439,86 @@ class MainActivity : Activity() {
             // mislukken zonder dat de hele sessie-initialisatie als mislukt telt.
             log("[ble20] EventStorageInventory niet gelukt (${e.message}), ga door.")
         }
+    }
+
+    // -------------------------------------------------------------------
+    // Ble20-lagen bovenop de versleutelde verbinding: lezen en schrijven
+    // van losse DataPoints (DpId), zoals AlbaClient.toggle_anal_shower().
+    // -------------------------------------------------------------------
+
+    private fun encodeDpAddress(dpId: Int): ByteArray {
+        val lo = dpId and 0xFF
+        val hi = (dpId ushr 8) and 0x7F
+        return byteArrayOf(lo.toByte(), hi.toByte())
+    }
+
+    /** decode_address(data, offset) uit Ble20Client.py: (dpId, instanceOrNull, nextOffset). */
+    private fun decodeDpAddress(data: ByteArray, offset: Int): Triple<Int, Int?, Int> {
+        val lo = data[offset].toInt() and 0xFF
+        val hi = data[offset + 1].toInt() and 0xFF
+        val hasInstance = (hi and 0x80) != 0
+        val dpId = ((hi and 0x7F) shl 8) or lo
+        return if (hasInstance) Triple(dpId, data[offset + 2].toInt() and 0xFF, offset + 3)
+        else Triple(dpId, null, offset + 2)
+    }
+
+    private suspend fun ble20Read(g: BluetoothGatt, dpId: Int): ByteArray {
+        val addr = encodeDpAddress(dpId)
+        writeNoResponse(g, security.wrapForSend(byteArrayOf(Ble20Cmd.READ_CMD.toByte()) + addr))
+        while (true) {
+            val frame = security.awaitPlaintext(5000)
+            val cmd = frame[0].toInt() and 0xFF
+            when (cmd) {
+                Ble20Cmd.READ_ANS -> {
+                    val (_, _, off) = decodeDpAddress(frame, 1)
+                    return frame.copyOfRange(off, frame.size)
+                }
+                Ble20Cmd.READ_ERROR -> throw HandshakeFailure("ReadError voor DpId $dpId")
+                else -> log("[ble20] (overgeslagen frame tijdens lezen, cmd=0x%02X)".format(cmd))
+            }
+        }
+    }
+
+    private suspend fun ble20Write(g: BluetoothGatt, dpId: Int, value: ByteArray) {
+        val addr = encodeDpAddress(dpId)
+        writeNoResponse(g, security.wrapForSend(byteArrayOf(Ble20Cmd.WRITE_CMD.toByte()) + addr + value))
+        while (true) {
+            val frame = security.awaitPlaintext(5000)
+            val cmd = frame[0].toInt() and 0xFF
+            when (cmd) {
+                Ble20Cmd.WRITE_ACK -> return
+                Ble20Cmd.WRITE_ERROR -> throw HandshakeFailure("WriteError voor DpId $dpId")
+                else -> log("[ble20] (overgeslagen frame tijdens schrijven, cmd=0x%02X)".format(cmd))
+            }
+        }
+    }
+
+    private fun ByteArray.toHexLog(): String =
+        if (isEmpty()) "(leeg)" else joinToString(" ") { "%02X".format(it) }
+
+    /**
+     * Zelfde logica als AlbaClient.toggle_anal_shower(): leest DP_ANAL_SHOWER_STATUS
+     * (564; status ≥3 = loopt), schrijft het tegenovergestelde naar
+     * DP_START_STOP_ANAL_SHOWER (563), en leest daarna opnieuw om te bevestigen.
+     * Dit is de enige stap die de douche echt aan- of uitzet.
+     */
+    private suspend fun runShowerToggleTest(g: BluetoothGatt) {
+        val dpStatus = 564
+        val dpStartStop = 563
+
+        val before = ble20Read(g, dpStatus)
+        val runningBefore = ((before.getOrNull(0)?.toInt() ?: 0) and 0xFF) >= 3
+        log("[shower] status vóór: ${before.toHexLog()} (loopt=$runningBefore)")
+
+        val newVal = if (runningBefore) 0 else 1
+        log("[shower] WriteCmd DP_START_STOP_ANAL_SHOWER <- $newVal")
+        ble20Write(g, dpStartStop, byteArrayOf(newVal.toByte()))
+        log("[shower] WriteAck ontvangen")
+
+        kotlinx.coroutines.delay(500)
+        val after = ble20Read(g, dpStatus)
+        val runningAfter = ((after.getOrNull(0)?.toInt() ?: 0) and 0xFF) >= 3
+        log("[shower] status na: ${after.toHexLog()} (loopt=$runningAfter)")
     }
 
     override fun onDestroy() {
