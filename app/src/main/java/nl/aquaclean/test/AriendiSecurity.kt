@@ -232,6 +232,15 @@ class AesCtrState(private val key: ByteArray, nonce2: ByteArray) {
 
 data class Frame(val isIFrame: Boolean, val ctrl: Int, val payload: ByteArray)
 
+/** Ble20-commandobytes die nodig zijn voor de sessie-initialisatie (geen douche-commando's). */
+object Ble20Cmd {
+    const val CAPABILITIES_CMD = 0xFD
+    const val CAPABILITIES_ACK = 0xFE
+    const val EVENT_STORAGE_INVENTORY = 0x50
+    const val EVENT_STORAGE_INVENTORY_COUNT = 0x51
+    const val EVENT_STORAGE_INVENTORY_DATA = 0x52
+}
+
 class HandshakeFailure(msg: String) : Exception(msg)
 
 /**
@@ -241,7 +250,9 @@ class HandshakeFailure(msg: String) : Exception(msg)
  */
 class AriendiSecurity {
     private val rxFrames = Channel<Frame>(capacity = Channel.UNLIMITED)
+    private val plaintextFrames = Channel<ByteArray>(capacity = Channel.UNLIMITED)
     private var rxBuf = ByteArray(0)
+    private var innerCobsBuf = ByteArray(0)
     private var txSeq = 0
     private var rxAck = 0
 
@@ -254,6 +265,7 @@ class AriendiSecurity {
 
     fun reset() {
         rxBuf = ByteArray(0)
+        innerCobsBuf = ByteArray(0)
         txSeq = 0
         rxAck = 0
         rxCipher = null
@@ -311,13 +323,59 @@ class AriendiSecurity {
             if ((ctrl and 0x01) == 0) { // I-frame
                 val peerNs = (ctrl ushr 1) and 0x07
                 rxAck = (peerNs + 1) % 8
-                rxFrames.trySend(Frame(true, ctrl, hdlcPayload))
+                if (handshakeDone) {
+                    if (hdlcPayload.isNotEmpty() && (hdlcPayload[0].toInt() and 0xFF) == SEC_ENCRYPTED) {
+                        val decrypted = rxCipher!!.process(hdlcPayload.copyOfRange(1, hdlcPayload.size))
+                        feedInnerCobs(decrypted).forEach { plaintextFrames.trySend(it) }
+                    }
+                } else {
+                    rxFrames.trySend(Frame(true, ctrl, hdlcPayload))
+                }
             } else if ((ctrl and 0x03) == 0x03) { // U-frame
                 rxFrames.trySend(Frame(false, ctrl, hdlcPayload))
             }
             // S-frames: niets te doen
         }
     }
+
+    /**
+     * Streaming binnenste-COBS-decoder voor ontsleutelde bytes: ...[0x00][COBS(payload+CRC16_LE)][0x00]...
+     * Een frame kan over twee opeenvolgende versleutelde pakketjes verdeeld zijn,
+     * vandaar het persistente buffer (zelfde aanpak als _feed_inner_cobs in Python).
+     */
+    private fun feedInnerCobs(data: ByteArray): List<ByteArray> {
+        val results = ArrayList<ByteArray>()
+        innerCobsBuf += data
+        while (true) {
+            val idx = innerCobsBuf.indexOf(0)
+            if (idx == -1) return results
+            if (idx == 0) {
+                innerCobsBuf = innerCobsBuf.copyOfRange(1, innerCobsBuf.size)
+                continue
+            }
+            val frameBytes = innerCobsBuf.copyOfRange(0, idx)
+            innerCobsBuf = innerCobsBuf.copyOfRange(idx + 1, innerCobsBuf.size)
+            val decoded = try { cobsDecode(frameBytes) } catch (e: Exception) { continue }
+            if (decoded.size < 2) continue
+            val crcRecv = (decoded[decoded.size - 2].toInt() and 0xFF) or
+                ((decoded[decoded.size - 1].toInt() and 0xFF) shl 8)
+            val crcCalc = crc16Kermit(decoded.copyOfRange(0, decoded.size - 2))
+            if (crcRecv == crcCalc) results.add(decoded.copyOfRange(0, decoded.size - 2))
+        }
+    }
+
+    /** Versleutelt en verpakt één Ble20-payload (bv. [0xFD] voor CapabilitiesCmd) tot ruwe ATT-bytes. */
+    fun wrapForSend(geberitPayload: ByteArray): ByteArray {
+        val crc = crc16Kermit(geberitPayload)
+        val withCrc = geberitPayload + byteArrayOf((crc and 0xFF).toByte(), ((crc ushr 8) and 0xFF).toByte())
+        val innerFrame = byteArrayOf(0) + cobsEncode(withCrc) + byteArrayOf(0)
+        val ciphertext = txCipher!!.process(innerFrame)
+        return attI(byteArrayOf(SEC_ENCRYPTED.toByte()) + ciphertext)
+    }
+
+    /** Wacht op het volgende ontsleutelde Ble20-antwoord. */
+    suspend fun awaitPlaintext(timeoutMs: Long = 5000): ByteArray =
+        withTimeout(timeoutMs) { plaintextFrames.receive() }
 
     private fun ByteArray.indexOf(value: Int): Int {
         for (i in indices) if ((this[i].toInt() and 0xFF) == value) return i
