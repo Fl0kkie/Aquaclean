@@ -234,6 +234,12 @@ data class Frame(val isIFrame: Boolean, val ctrl: Int, val payload: ByteArray)
 
 /** Ble20-commandobytes die nodig zijn voor de sessie-initialisatie (geen douche-commando's). */
 object Ble20Cmd {
+    const val READ_CMD = 0x10
+    const val READ_ANS = 0x11
+    const val READ_ERROR = 0x12
+    const val WRITE_CMD = 0x20
+    const val WRITE_ACK = 0x21
+    const val WRITE_ERROR = 0x22
     const val CAPABILITIES_CMD = 0xFD
     const val CAPABILITIES_ACK = 0xFE
     const val EVENT_STORAGE_INVENTORY = 0x50
