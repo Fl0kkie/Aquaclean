@@ -362,13 +362,71 @@ class MainActivity : Activity() {
                     sendFn = { bytes -> writeNoResponse(g, bytes) },
                     log = { msg -> log("[handshake] $msg") }
                 )
-                log("[handshake] GESLAAGD. Sessiesleutels zijn afgeleid en er is verder niets naar de wc gestuurd.")
+                log("[handshake] GESLAAGD. Sessiesleutels zijn afgeleid.")
+                runCapabilitiesAndEventStorage(g)
+                log("[handshake] Klaar. Er is nog steeds niets naar de douche zelf gestuurd.")
             } catch (e: Exception) {
                 log("[handshake] MISLUKT: ${e.message}")
             } finally {
                 log("[handshake] Loskoppelen (eenmalige test, geen herhaling).")
                 handler.postDelayed({ g.disconnect() }, 300)
             }
+        }
+    }
+
+    /**
+     * Dezelfde twee stappen die de officiële app na elke verse verbinding doet
+     * (AlbaClient.post_connect: CapabilitiesCmd + EventStorageInventory), nodig
+     * om te voorkomen dat de wc deze sessie als een onbekende/ongeregistreerde
+     * client behandelt. Nog steeds alleen lezen, geen douche-besturing.
+     */
+    private suspend fun runCapabilitiesAndEventStorage(g: BluetoothGatt) {
+        log("[ble20] CapabilitiesCmd ->")
+        g.let { writeNoResponse(it, security.wrapForSend(byteArrayOf(Ble20Cmd.CAPABILITIES_CMD.toByte()))) }
+        var flags = 0
+        while (true) {
+            val frame = security.awaitPlaintext(5000)
+            val cmd = frame[0].toInt() and 0xFF
+            log("[ble20] <- cmd=0x%02X (%d bytes)".format(cmd, frame.size))
+            if (cmd == Ble20Cmd.CAPABILITIES_ACK) {
+                flags = if (frame.size > 1) (frame[1].toInt() and 0xFF) else 0
+                log("[ble20] Capabilities flags=0x%02X".format(flags))
+                break
+            }
+        }
+
+        val extended = (flags and 0x04) != 0
+        val esiPayload = if (extended) {
+            byteArrayOf(Ble20Cmd.EVENT_STORAGE_INVENTORY.toByte(), 0x01)
+        } else {
+            byteArrayOf(Ble20Cmd.EVENT_STORAGE_INVENTORY.toByte())
+        }
+        log("[ble20] EventStorageInventory${if (extended) " (extended)" else ""} ->")
+        try {
+            writeNoResponse(g, security.wrapForSend(esiPayload))
+            var remaining = -1
+            while (true) {
+                val frame = security.awaitPlaintext(5000)
+                val cmd = frame[0].toInt() and 0xFF
+                when (cmd) {
+                    Ble20Cmd.EVENT_STORAGE_INVENTORY_COUNT -> {
+                        remaining = if (frame.size >= 3) {
+                            (frame[1].toInt() and 0xFF) or ((frame[2].toInt() and 0xFF) shl 8)
+                        } else 0
+                        log("[ble20] EventStorageInventoryCount=$remaining")
+                        if (remaining <= 0) return
+                    }
+                    Ble20Cmd.EVENT_STORAGE_INVENTORY_DATA -> {
+                        remaining--
+                        if (remaining <= 0) return
+                    }
+                    else -> log("[ble20] (overgeslagen frame cmd=0x%02X)".format(cmd))
+                }
+            }
+        } catch (e: Exception) {
+            // Net als in de Python-bron (post_connect): EventStorageInventory mag
+            // mislukken zonder dat de hele sessie-initialisatie als mislukt telt.
+            log("[ble20] EventStorageInventory niet gelukt (${e.message}), ga door.")
         }
     }
 
