@@ -18,15 +18,20 @@ import android.os.ParcelUuid
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import java.util.ArrayDeque
 import java.util.UUID
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 
 @SuppressLint("MissingPermission")
 class MainActivity : Activity() {
@@ -38,13 +43,34 @@ class MainActivity : Activity() {
     private var scanner: BluetoothLeScanner? = null
     private var gatt: BluetoothGatt? = null
 
-    // --- apart pad voor de eenmalige handshake-test (versie 0.3) ---
+    // --- diagnosepad: eenmalige handshake-test / status+toggle-test (0.3-0.5) ---
     private var handshakeMode = false
-    private var doShowerToggle = false // true = ook echt de douche aan/uit schakelen
+    private var doShowerToggle = false
+    private var persistentSession = false // true = sessie blijft open i.p.v. direct loskoppelen
     private var handshakeGatt: BluetoothGatt? = null
     private var writeChar: BluetoothGattCharacteristic? = null
     private val security = AriendiSecurity()
     private val scope = CoroutineScope(Dispatchers.Main + Job())
+
+    // --- echte, persistente sessie (0.6) ---
+    private var sessionGatt: BluetoothGatt? = null
+    private var lastShowerStatus = -1
+    private var lastUserSitting = false
+    private var pendingDeferred: CompletableDeferred<ByteArray>? = null
+    private var pendingCmdFilter: ((Int) -> Boolean)? = null
+
+    // UI-elementen van de echte bediening
+    private lateinit var connectSessionBtn: Button
+    private lateinit var disconnectSessionBtn: Button
+    private lateinit var statusText: TextView
+    private lateinit var startStopBtn: Button
+    private lateinit var oscSwitch: Switch
+    private lateinit var posLabel: TextView
+    private lateinit var posSeek: SeekBar
+    private lateinit var intLabel: TextView
+    private lateinit var intSeek: SeekBar
+    private lateinit var tempLabel: TextView
+    private lateinit var tempSeek: SeekBar
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -53,18 +79,64 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(32, 96, 32, 32)
         }
+
+        // --- diagnoseknoppen (blijven staan, handig bij problemen) ---
         val scanBtn = Button(this).apply {
             text = "Scan en verbind (alleen lezen)"
-            setOnClickListener { handshakeMode = false; doShowerToggle = false; startScan() }
+            setOnClickListener { handshakeMode = false; doShowerToggle = false; persistentSession = false; startScan() }
         }
         val handshakeBtn = Button(this).apply {
             text = "Handshake-test (1x, daarna loskoppelen)"
-            setOnClickListener { handshakeMode = true; doShowerToggle = false; startScan() }
+            setOnClickListener { handshakeMode = true; doShowerToggle = false; persistentSession = false; startScan() }
         }
         val toggleBtn = Button(this).apply {
-            text = "Douchestatus lezen + AAN/UIT schakelen (schrijft naar de wc!)"
-            setOnClickListener { handshakeMode = true; doShowerToggle = true; startScan() }
+            text = "Douchestatus lezen + AAN/UIT schakelen (1x, schrijft naar de wc!)"
+            setOnClickListener { handshakeMode = true; doShowerToggle = true; persistentSession = false; startScan() }
         }
+
+        val sectionLabel = TextView(this).apply {
+            text = "\n--- Echte bediening (verbinding blijft open) ---"
+            setPadding(0, 32, 0, 8)
+        }
+
+        connectSessionBtn = Button(this).apply {
+            text = "Sessie starten (blijft verbonden)"
+            setOnClickListener {
+                handshakeMode = true; doShowerToggle = false; persistentSession = true
+                startScan()
+            }
+        }
+        disconnectSessionBtn = Button(this).apply {
+            text = "Sessie loskoppelen"
+            isEnabled = false
+            setOnClickListener { sessionGatt?.disconnect() }
+        }
+        statusText = TextView(this).apply {
+            text = "Status: (nog niet verbonden)"
+            textSize = 16f
+            setPadding(0, 16, 0, 8)
+        }
+        startStopBtn = Button(this).apply {
+            text = "Start/Stop douche"
+            isEnabled = false
+            setOnClickListener { onStartStopClicked() }
+        }
+        oscSwitch = Switch(this).apply {
+            text = "Oscillerende douche"
+            isEnabled = false
+            setOnCheckedChangeListener { _, checked ->
+                if (!isPressed) return@setOnCheckedChangeListener
+                writeSliderValue("oscillatie", DpId.SET_ACTIVE_ANAL_SPRAY_ARM_OSCILLATION, if (checked) 1 else 0)
+            }
+        }
+
+        posLabel = TextView(this).apply { text = "Armpositie: -" }
+        posSeek = makeSeekBar(max = 4, label = "Armpositie", dpId = DpId.SET_ACTIVE_ANAL_SPRAY_ARM_POSITION) { posLabel.text = it }
+        intLabel = TextView(this).apply { text = "Straalsterkte: -" }
+        intSeek = makeSeekBar(max = 4, label = "Straalsterkte", dpId = DpId.SET_ACTIVE_ANAL_SPRAY_INTENSITY) { intLabel.text = it }
+        tempLabel = TextView(this).apply { text = "Watertemperatuur: -" }
+        tempSeek = makeSeekBar(max = 5, label = "Watertemperatuur", dpId = DpId.SET_ACTIVE_SHOWER_WATER_TEMPERATURE) { tempLabel.text = it }
+
         val copyBtn = Button(this).apply {
             text = "Kopieer log"
             setOnClickListener {
@@ -83,10 +155,86 @@ class MainActivity : Activity() {
         root.addView(scanBtn)
         root.addView(handshakeBtn)
         root.addView(toggleBtn)
+        root.addView(sectionLabel)
+        root.addView(connectSessionBtn)
+        root.addView(disconnectSessionBtn)
+        root.addView(statusText)
+        root.addView(startStopBtn)
+        root.addView(oscSwitch)
+        root.addView(posLabel)
+        root.addView(posSeek)
+        root.addView(intLabel)
+        root.addView(intSeek)
+        root.addView(tempLabel)
+        root.addView(tempSeek)
         root.addView(copyBtn)
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(root)
         log("Klaar. Zit je op de wc en is de Geberit-app volledig afgesloten? Tik dan op Scan.")
+    }
+
+    private fun makeSeekBar(max: Int, label: String, dpId: Int, onChange: (String) -> Unit): SeekBar {
+        return SeekBar(this).apply {
+            this.max = max
+            isEnabled = false
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, value: Int, fromUser: Boolean) {
+                    onChange("$label: $value")
+                }
+                override fun onStartTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) {
+                    writeSliderValue(label, dpId, sb.progress)
+                }
+            })
+        }
+    }
+
+    private fun writeSliderValue(label: String, dpId: Int, value: Int) {
+        val g = sessionGatt
+        if (g == null) {
+            log("[sessie] geen actieve verbinding, $label niet verstuurd")
+            return
+        }
+        scope.launch {
+            try {
+                ble20Write(g, dpId, byteArrayOf(value.toByte()))
+                log("[sessie] $label -> $value verstuurd")
+            } catch (e: Exception) {
+                log("[sessie] $label schrijven mislukt: ${e.message}")
+            }
+        }
+    }
+
+    private fun onStartStopClicked() {
+        val g = sessionGatt ?: return
+        scope.launch {
+            try {
+                val running = lastShowerStatus >= 3
+                val newVal = if (running) 0 else 1
+                log("[sessie] WriteCmd DP_START_STOP_ANAL_SHOWER <- $newVal")
+                ble20Write(g, DpId.START_STOP_ANAL_SHOWER, byteArrayOf(newVal.toByte()))
+                log("[sessie] WriteAck ontvangen; status komt via notificatie binnen")
+            } catch (e: Exception) {
+                log("[sessie] Start/Stop schrijven mislukt: ${e.message}")
+            }
+        }
+    }
+
+    private fun updateStatusUi() {
+        val label = SHOWER_STATUS_LABELS[lastShowerStatus] ?: "onbekend"
+        statusText.text = "Status: $label (${lastShowerStatus})  —  zit: ${if (lastUserSitting) "ja" else "nee"}"
+        startStopBtn.text = if (lastShowerStatus >= 3) "Stop douche" else "Start douche"
+    }
+
+    private fun setSessionUiEnabled(enabled: Boolean) {
+        connectSessionBtn.isEnabled = !enabled
+        disconnectSessionBtn.isEnabled = enabled
+        startStopBtn.isEnabled = enabled
+        oscSwitch.isEnabled = enabled
+        posSeek.isEnabled = enabled
+        intSeek.isEnabled = enabled
+        tempSeek.isEnabled = enabled
+        if (!enabled) statusText.text = "Status: (niet verbonden)"
     }
 
     private fun log(msg: String) {
@@ -255,9 +403,9 @@ class MainActivity : Activity() {
     }
 
     // -------------------------------------------------------------------
-    // Apart pad: eenmalige Arendi-handshake, daarna meteen loskoppelen.
-    // Er wordt na de handshake niets anders verstuurd (geen inventory,
-    // geen capabilities, geen douche-commando's).
+    // Versleutelde verbinding: handshake + Ble20, gedeeld door het
+    // diagnosepad (eenmalig, dan loskoppelen) en de echte, persistente
+    // sessie (blijft open totdat de gebruiker loskoppelt).
     // -------------------------------------------------------------------
 
     private val handshakeGattCb = object : BluetoothGattCallback() {
@@ -265,8 +413,6 @@ class MainActivity : Activity() {
             log("[handshake] Verbindingsstatus: status=$status nieuw=$newState")
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 log("[handshake] Verbonden, MTU opvragen...")
-                // Standaard-MTU geeft maar 20 bruikbare bytes per schrijfactie;
-                // het KE-verzoek is ~55 bytes en zou anders stil worden afgekapt.
                 if (!g.requestMtu(185)) {
                     log("[handshake] requestMtu afgewezen, toch proberen services op te halen...")
                     g.discoverServices()
@@ -274,6 +420,10 @@ class MainActivity : Activity() {
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 log("[handshake] Verbinding verbroken.")
                 g.close()
+                if (g == sessionGatt) {
+                    sessionGatt = null
+                    runOnUiThread { setSessionUiEnabled(false) }
+                }
             }
         }
 
@@ -301,12 +451,11 @@ class MainActivity : Activity() {
                 log("[handshake] Notify aanzetten niet gelukt, afbreken.")
                 g.disconnect()
             }
-            // runHandshake() start zodra onDescriptorWrite bevestigt dat notify aanstaat.
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
             log("[handshake] Notify aangezet, status=$status. Handshake starten...")
-            runHandshake(g)
+            if (persistentSession) runSessionInit(g) else runHandshake(g)
         }
 
         @Suppress("DEPRECATION")
@@ -316,14 +465,9 @@ class MainActivity : Activity() {
 
         @Suppress("DEPRECATION")
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
-            // alleen voor logging/foutopsporing; de handshake wacht op notify-antwoorden
         }
     }
 
-    /**
-     * Schrijft één klein stukje (ten hoogste chunkSize bytes) zonder bevestiging.
-     * Geeft true terug als de opdracht is geaccepteerd.
-     */
     private fun writeChunk(g: BluetoothGatt, bytes: ByteArray): Boolean {
         val c = writeChar ?: return false
         return if (Build.VERSION.SDK_INT >= 33) {
@@ -344,12 +488,6 @@ class MainActivity : Activity() {
         }
     }
 
-    /**
-     * Knipt een volledig ATT-frame op in stukjes van ten hoogste 20 bytes en
-     * schrijft ze één voor één, zoals de officiële bridge (BluetoothLeConnector.py,
-     * regel ~683-700: chunk_size=20, response=False) ook doet. De wc plakt de
-     * stukjes zelf weer aan elkaar via de 0x00...0x00-COBS-afbakening.
-     */
     private suspend fun writeNoResponse(g: BluetoothGatt, bytes: ByteArray) {
         val chunkSize = 20
         var off = 0
@@ -357,9 +495,13 @@ class MainActivity : Activity() {
             val end = minOf(off + chunkSize, bytes.size)
             writeChunk(g, bytes.copyOfRange(off, end))
             off = end
-            if (off < bytes.size) kotlinx.coroutines.delay(20) // ruimte voor de BLE-stack tussen writes
+            if (off < bytes.size) kotlinx.coroutines.delay(20)
         }
     }
+
+    // -------------------------------------------------------------------
+    // Diagnosepad: eenmalige handshake-test, daarna loskoppelen (0.3-0.5)
+    // -------------------------------------------------------------------
 
     private fun runHandshake(g: BluetoothGatt) {
         scope.launch {
@@ -369,6 +511,7 @@ class MainActivity : Activity() {
                     log = { msg -> log("[handshake] $msg") }
                 )
                 log("[handshake] GESLAAGD. Sessiesleutels zijn afgeleid.")
+                startRxLoop(g)
                 runCapabilitiesAndEventStorage(g)
                 if (doShowerToggle) {
                     log("[shower] Status lezen en eenmalig aan/uit schakelen...")
@@ -385,18 +528,201 @@ class MainActivity : Activity() {
         }
     }
 
+    private suspend fun runShowerToggleTest(g: BluetoothGatt) {
+        val before = ble20Read(g, DpId.ANAL_SHOWER_STATUS)
+        val runningBefore = ((before.getOrNull(0)?.toInt() ?: 0) and 0xFF) >= 3
+        log("[shower] status vóór: ${before.toHexLog()} (loopt=$runningBefore)")
+
+        val newVal = if (runningBefore) 0 else 1
+        log("[shower] WriteCmd DP_START_STOP_ANAL_SHOWER <- $newVal")
+        ble20Write(g, DpId.START_STOP_ANAL_SHOWER, byteArrayOf(newVal.toByte()))
+        log("[shower] WriteAck ontvangen")
+
+        kotlinx.coroutines.delay(500)
+        val after = ble20Read(g, DpId.ANAL_SHOWER_STATUS)
+        val runningAfter = ((after.getOrNull(0)?.toInt() ?: 0) and 0xFF) >= 3
+        log("[shower] status na: ${after.toHexLog()} (loopt=$runningAfter)")
+    }
+
+    // -------------------------------------------------------------------
+    // Echte, persistente sessie (0.6): verbinding blijft open, statusupdates
+    // komen via Ble20-notificaties binnen in plaats van steeds opnieuw lezen.
+    // -------------------------------------------------------------------
+
+    private fun runSessionInit(g: BluetoothGatt) {
+        scope.launch {
+            try {
+                security.performHandshake(
+                    sendFn = { bytes -> writeNoResponse(g, bytes) },
+                    log = { msg -> log("[sessie] $msg") }
+                )
+                log("[sessie] Handshake geslaagd, sessiesleutels afgeleid.")
+                startRxLoop(g)
+                runCapabilitiesAndEventStorage(g)
+
+                ble20EnableNotify(g, DpId.ANAL_SHOWER_STATUS)
+                ble20EnableNotify(g, DpId.USER_DETECTION_STATUS)
+
+                val st = ble20Read(g, DpId.ANAL_SHOWER_STATUS)
+                lastShowerStatus = (st.getOrNull(0)?.toInt() ?: -1) and 0xFF
+                val ud = ble20Read(g, DpId.USER_DETECTION_STATUS)
+                lastUserSitting = (ud.getOrNull(0)?.toInt() ?: 0) != 0
+
+                sessionGatt = g
+                runOnUiThread {
+                    updateStatusUi()
+                    setSessionUiEnabled(true)
+                }
+                log("[sessie] Actief. Notificaties lopen; bedien hierboven. Tik op 'Sessie loskoppelen' als je klaar bent.")
+            } catch (e: Exception) {
+                log("[sessie] Opzetten mislukt: ${e.message}")
+                handler.postDelayed({ g.disconnect() }, 300)
+            }
+        }
+    }
+
     /**
-     * Dezelfde twee stappen die de officiële app na elke verse verbinding doet
-     * (AlbaClient.post_connect: CapabilitiesCmd + EventStorageInventory), nodig
-     * om te voorkomen dat de wc deze sessie als een onbekende/ongeregistreerde
-     * client behandelt. Nog steeds alleen lezen, geen douche-besturing.
+     * Eén centrale ontvangstlus per sessie: Ble20-NotifyData-frames gaan naar
+     * handleNotifyData(), al het andere naar de op dat moment wachtende
+     * aanvraag (expectFrame). Zo kunnen reads/writes en live notificaties
+     * dezelfde versleutelde kanaal delen zonder elkaar te verstoren.
      */
+    private fun startRxLoop(g: BluetoothGatt) {
+        scope.launch {
+            while (isActive) {
+                val frame = try {
+                    security.awaitPlaintext(600_000)
+                } catch (e: Exception) {
+                    log("[rx] ontvangstlus gestopt: ${e.message}")
+                    break
+                }
+                if (frame.isEmpty()) continue
+                val cmd = frame[0].toInt() and 0xFF
+                if (cmd == Ble20Cmd.NOTIFY_DATA) {
+                    handleNotifyData(frame)
+                    continue
+                }
+                val deferred = pendingDeferred
+                val filter = pendingCmdFilter
+                if (deferred != null && (filter == null || filter(cmd))) {
+                    pendingDeferred = null
+                    pendingCmdFilter = null
+                    deferred.complete(frame)
+                } else {
+                    log("[ble20] (ongevraagd frame genegeerd, cmd=0x%02X)".format(cmd))
+                }
+            }
+        }
+    }
+
+    private suspend fun expectFrame(timeoutMs: Long = 5000, matches: ((Int) -> Boolean)? = null): ByteArray {
+        val d = CompletableDeferred<ByteArray>()
+        pendingCmdFilter = matches
+        pendingDeferred = d
+        try {
+            return withTimeout(timeoutMs) { d.await() }
+        } finally {
+            if (pendingDeferred === d) {
+                pendingDeferred = null
+                pendingCmdFilter = null
+            }
+        }
+    }
+
+    private fun handleNotifyData(frame: ByteArray) {
+        if (frame.size < 3) return
+        val (dpId, _, off) = decodeDpAddress(frame, 1)
+        val value = frame.copyOfRange(off, frame.size)
+        when (dpId) {
+            DpId.ANAL_SHOWER_STATUS -> {
+                lastShowerStatus = (value.getOrNull(0)?.toInt() ?: -1) and 0xFF
+                runOnUiThread { updateStatusUi() }
+                log("[notify] douchestatus=$lastShowerStatus (${SHOWER_STATUS_LABELS[lastShowerStatus] ?: "onbekend"})")
+            }
+            DpId.USER_DETECTION_STATUS -> {
+                lastUserSitting = (value.getOrNull(0)?.toInt() ?: 0) != 0
+                runOnUiThread { updateStatusUi() }
+                log("[notify] gebruiker zit=$lastUserSitting")
+            }
+            else -> log("[notify] dp=$dpId waarde=${value.toHexLog()}")
+        }
+    }
+
+    // -------------------------------------------------------------------
+    // Ble20-lagen: lezen, schrijven en notify-enable van losse DataPoints,
+    // en de sessie-initialisatie (CapabilitiesCmd + EventStorageInventory)
+    // die de officiële app ook na elke verse verbinding doet.
+    // -------------------------------------------------------------------
+
+    private fun encodeDpAddress(dpId: Int): ByteArray {
+        val lo = dpId and 0xFF
+        val hi = (dpId ushr 8) and 0x7F
+        return byteArrayOf(lo.toByte(), hi.toByte())
+    }
+
+    private fun decodeDpAddress(data: ByteArray, offset: Int): Triple<Int, Int?, Int> {
+        val lo = data[offset].toInt() and 0xFF
+        val hi = data[offset + 1].toInt() and 0xFF
+        val hasInstance = (hi and 0x80) != 0
+        val dpId = ((hi and 0x7F) shl 8) or lo
+        return if (hasInstance) Triple(dpId, data[offset + 2].toInt() and 0xFF, offset + 3)
+        else Triple(dpId, null, offset + 2)
+    }
+
+    private suspend fun ble20Read(g: BluetoothGatt, dpId: Int): ByteArray {
+        val addr = encodeDpAddress(dpId)
+        writeNoResponse(g, security.wrapForSend(byteArrayOf(Ble20Cmd.READ_CMD.toByte()) + addr))
+        while (true) {
+            val frame = expectFrame(5000)
+            val cmd = frame[0].toInt() and 0xFF
+            when (cmd) {
+                Ble20Cmd.READ_ANS -> {
+                    val (_, _, off) = decodeDpAddress(frame, 1)
+                    return frame.copyOfRange(off, frame.size)
+                }
+                Ble20Cmd.READ_ERROR -> throw HandshakeFailure("ReadError voor DpId $dpId")
+                else -> log("[ble20] (overgeslagen frame tijdens lezen, cmd=0x%02X)".format(cmd))
+            }
+        }
+    }
+
+    private suspend fun ble20Write(g: BluetoothGatt, dpId: Int, value: ByteArray) {
+        val addr = encodeDpAddress(dpId)
+        writeNoResponse(g, security.wrapForSend(byteArrayOf(Ble20Cmd.WRITE_CMD.toByte()) + addr + value))
+        while (true) {
+            val frame = expectFrame(5000)
+            val cmd = frame[0].toInt() and 0xFF
+            when (cmd) {
+                Ble20Cmd.WRITE_ACK -> return
+                Ble20Cmd.WRITE_ERROR -> throw HandshakeFailure("WriteError voor DpId $dpId")
+                else -> log("[ble20] (overgeslagen frame tijdens schrijven, cmd=0x%02X)".format(cmd))
+            }
+        }
+    }
+
+    private suspend fun ble20EnableNotify(g: BluetoothGatt, dpId: Int) {
+        val addr = encodeDpAddress(dpId)
+        writeNoResponse(g, security.wrapForSend(byteArrayOf(Ble20Cmd.NOTIFY_ENABLE.toByte()) + addr))
+        while (true) {
+            val frame = expectFrame(5000)
+            val cmd = frame[0].toInt() and 0xFF
+            when (cmd) {
+                Ble20Cmd.NOTIFY_ACK -> { log("[ble20] notify aan voor dp=$dpId"); return }
+                Ble20Cmd.NOTIFY_ERROR -> throw HandshakeFailure("NotifyError voor DpId $dpId")
+                else -> log("[ble20] (overgeslagen frame tijdens notify-enable, cmd=0x%02X)".format(cmd))
+            }
+        }
+    }
+
+    private fun ByteArray.toHexLog(): String =
+        if (isEmpty()) "(leeg)" else joinToString(" ") { "%02X".format(it) }
+
     private suspend fun runCapabilitiesAndEventStorage(g: BluetoothGatt) {
         log("[ble20] CapabilitiesCmd ->")
-        g.let { writeNoResponse(it, security.wrapForSend(byteArrayOf(Ble20Cmd.CAPABILITIES_CMD.toByte()))) }
+        writeNoResponse(g, security.wrapForSend(byteArrayOf(Ble20Cmd.CAPABILITIES_CMD.toByte())))
         var flags = 0
         while (true) {
-            val frame = security.awaitPlaintext(5000)
+            val frame = expectFrame(5000)
             val cmd = frame[0].toInt() and 0xFF
             log("[ble20] <- cmd=0x%02X (%d bytes)".format(cmd, frame.size))
             if (cmd == Ble20Cmd.CAPABILITIES_ACK) {
@@ -417,7 +743,7 @@ class MainActivity : Activity() {
             writeNoResponse(g, security.wrapForSend(esiPayload))
             var remaining = -1
             while (true) {
-                val frame = security.awaitPlaintext(5000)
+                val frame = expectFrame(5000)
                 val cmd = frame[0].toInt() and 0xFF
                 when (cmd) {
                     Ble20Cmd.EVENT_STORAGE_INVENTORY_COUNT -> {
@@ -435,90 +761,8 @@ class MainActivity : Activity() {
                 }
             }
         } catch (e: Exception) {
-            // Net als in de Python-bron (post_connect): EventStorageInventory mag
-            // mislukken zonder dat de hele sessie-initialisatie als mislukt telt.
             log("[ble20] EventStorageInventory niet gelukt (${e.message}), ga door.")
         }
-    }
-
-    // -------------------------------------------------------------------
-    // Ble20-lagen bovenop de versleutelde verbinding: lezen en schrijven
-    // van losse DataPoints (DpId), zoals AlbaClient.toggle_anal_shower().
-    // -------------------------------------------------------------------
-
-    private fun encodeDpAddress(dpId: Int): ByteArray {
-        val lo = dpId and 0xFF
-        val hi = (dpId ushr 8) and 0x7F
-        return byteArrayOf(lo.toByte(), hi.toByte())
-    }
-
-    /** decode_address(data, offset) uit Ble20Client.py: (dpId, instanceOrNull, nextOffset). */
-    private fun decodeDpAddress(data: ByteArray, offset: Int): Triple<Int, Int?, Int> {
-        val lo = data[offset].toInt() and 0xFF
-        val hi = data[offset + 1].toInt() and 0xFF
-        val hasInstance = (hi and 0x80) != 0
-        val dpId = ((hi and 0x7F) shl 8) or lo
-        return if (hasInstance) Triple(dpId, data[offset + 2].toInt() and 0xFF, offset + 3)
-        else Triple(dpId, null, offset + 2)
-    }
-
-    private suspend fun ble20Read(g: BluetoothGatt, dpId: Int): ByteArray {
-        val addr = encodeDpAddress(dpId)
-        writeNoResponse(g, security.wrapForSend(byteArrayOf(Ble20Cmd.READ_CMD.toByte()) + addr))
-        while (true) {
-            val frame = security.awaitPlaintext(5000)
-            val cmd = frame[0].toInt() and 0xFF
-            when (cmd) {
-                Ble20Cmd.READ_ANS -> {
-                    val (_, _, off) = decodeDpAddress(frame, 1)
-                    return frame.copyOfRange(off, frame.size)
-                }
-                Ble20Cmd.READ_ERROR -> throw HandshakeFailure("ReadError voor DpId $dpId")
-                else -> log("[ble20] (overgeslagen frame tijdens lezen, cmd=0x%02X)".format(cmd))
-            }
-        }
-    }
-
-    private suspend fun ble20Write(g: BluetoothGatt, dpId: Int, value: ByteArray) {
-        val addr = encodeDpAddress(dpId)
-        writeNoResponse(g, security.wrapForSend(byteArrayOf(Ble20Cmd.WRITE_CMD.toByte()) + addr + value))
-        while (true) {
-            val frame = security.awaitPlaintext(5000)
-            val cmd = frame[0].toInt() and 0xFF
-            when (cmd) {
-                Ble20Cmd.WRITE_ACK -> return
-                Ble20Cmd.WRITE_ERROR -> throw HandshakeFailure("WriteError voor DpId $dpId")
-                else -> log("[ble20] (overgeslagen frame tijdens schrijven, cmd=0x%02X)".format(cmd))
-            }
-        }
-    }
-
-    private fun ByteArray.toHexLog(): String =
-        if (isEmpty()) "(leeg)" else joinToString(" ") { "%02X".format(it) }
-
-    /**
-     * Zelfde logica als AlbaClient.toggle_anal_shower(): leest DP_ANAL_SHOWER_STATUS
-     * (564; status ≥3 = loopt), schrijft het tegenovergestelde naar
-     * DP_START_STOP_ANAL_SHOWER (563), en leest daarna opnieuw om te bevestigen.
-     * Dit is de enige stap die de douche echt aan- of uitzet.
-     */
-    private suspend fun runShowerToggleTest(g: BluetoothGatt) {
-        val dpStatus = 564
-        val dpStartStop = 563
-
-        val before = ble20Read(g, dpStatus)
-        val runningBefore = ((before.getOrNull(0)?.toInt() ?: 0) and 0xFF) >= 3
-        log("[shower] status vóór: ${before.toHexLog()} (loopt=$runningBefore)")
-
-        val newVal = if (runningBefore) 0 else 1
-        log("[shower] WriteCmd DP_START_STOP_ANAL_SHOWER <- $newVal")
-        ble20Write(g, dpStartStop, byteArrayOf(newVal.toByte()))
-        log("[shower] WriteAck ontvangen")
-
-        kotlinx.coroutines.delay(500)
-        val after = ble20Read(g, dpStatus)
-        val runningAfter = ((after.getOrNull(0)?.toInt() ?: 0) and 0xFF) >= 3
-        log("[shower] status na: ${after.toHexLog()} (loopt=$runningAfter)")
     }
 
     override fun onDestroy() {
