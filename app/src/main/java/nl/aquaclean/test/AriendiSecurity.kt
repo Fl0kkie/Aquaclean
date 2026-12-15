@@ -240,12 +240,33 @@ object Ble20Cmd {
     const val WRITE_CMD = 0x20
     const val WRITE_ACK = 0x21
     const val WRITE_ERROR = 0x22
+    const val NOTIFY_ENABLE = 0x30
+    const val NOTIFY_DISABLE = 0x31
+    const val NOTIFY_ACK = 0x32
+    const val NOTIFY_ERROR = 0x33
+    const val NOTIFY_DATA = 0x34
     const val CAPABILITIES_CMD = 0xFD
     const val CAPABILITIES_ACK = 0xFE
     const val EVENT_STORAGE_INVENTORY = 0x50
     const val EVENT_STORAGE_INVENTORY_COUNT = 0x51
     const val EVENT_STORAGE_INVENTORY_DATA = 0x52
 }
+
+/** DataPoint-ID's voor de anal-douche, uit docs/developer/alba-dpid-reference.md. */
+object DpId {
+    const val START_STOP_ANAL_SHOWER = 563          // write: 0=stop, 1=start
+    const val ANAL_SHOWER_STATUS = 564              // read/notify: 0-7, zie SHOWER_STATUS_LABELS
+    const val USER_DETECTION_STATUS = 607           // read/notify: 0/1, zit iemand erop
+    const val SET_ACTIVE_ANAL_SPRAY_INTENSITY = 570 // write: 0-4 (Level 1-5)
+    const val SET_ACTIVE_ANAL_SPRAY_ARM_POSITION = 572 // write: 0-4 (Positie 1-5)
+    const val SET_ACTIVE_SHOWER_WATER_TEMPERATURE = 574 // write: 0-5 (0=uit, 1-5=niveau)
+    const val SET_ACTIVE_ANAL_SPRAY_ARM_OSCILLATION = 576 // write: 0/1
+}
+
+val SHOWER_STATUS_LABELS = mapOf(
+    0 to "Fout", 1 to "Uitgeschakeld", 2 to "Gereed", 3 to "Voorspoelen",
+    4 to "Arm schuift uit", 5 to "Doucht", 6 to "Arm trekt in", 7 to "Naspoelen"
+)
 
 class HandshakeFailure(msg: String) : Exception(msg)
 
