@@ -24,7 +24,6 @@ import android.widget.TextView
 import android.widget.Toast
 import java.util.ArrayDeque
 import java.util.UUID
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -56,8 +55,8 @@ class MainActivity : Activity() {
     private var sessionGatt: BluetoothGatt? = null
     private var lastShowerStatus = -1
     private var lastUserSitting = false
-    private var pendingDeferred: CompletableDeferred<ByteArray>? = null
-    private var pendingCmdFilter: ((Int) -> Boolean)? = null
+    private val responseFrames = kotlinx.coroutines.channels.Channel<ByteArray>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+    private var pollJob: Job? = null
 
     // UI-elementen van de echte bediening
     private lateinit var connectSessionBtn: Button
@@ -422,6 +421,7 @@ class MainActivity : Activity() {
                 g.close()
                 if (g == sessionGatt) {
                     sessionGatt = null
+                    pollJob?.cancel(); pollJob = null
                     runOnUiThread { setSessionUiEnabled(false) }
                 }
             }
@@ -573,7 +573,8 @@ class MainActivity : Activity() {
                     updateStatusUi()
                     setSessionUiEnabled(true)
                 }
-                log("[sessie] Actief. Notificaties lopen; bedien hierboven. Tik op 'Sessie loskoppelen' als je klaar bent.")
+                startPolling(g)
+                log("[sessie] Actief. Notificaties + peiling lopen; bedien hierboven. Tik op 'Sessie loskoppelen' als je klaar bent.")
             } catch (e: Exception) {
                 log("[sessie] Opzetten mislukt: ${e.message}")
                 handler.postDelayed({ g.disconnect() }, 300)
@@ -587,6 +588,14 @@ class MainActivity : Activity() {
      * aanvraag (expectFrame). Zo kunnen reads/writes en live notificaties
      * dezelfde versleutelde kanaal delen zonder elkaar te verstoren.
      */
+    /**
+     * Ble20-NotifyData-frames gaan meteen naar handleNotifyData(); elk ander
+     * frame wordt in aankomstvolgorde in een buffer gezet. Omdat we nooit meer
+     * dan één aanvraag tegelijk uitstaan hebben, is "het eerstvolgende
+     * niet-Notify-frame" altijd het antwoord op onze laatste aanvraag — ook
+     * als het antwoord al binnenkomt vóórdat expectFrame() is aangeroepen
+     * (dat was de bug: eerder gingen zulke snelle antwoorden verloren).
+     */
     private fun startRxLoop(g: BluetoothGatt) {
         scope.launch {
             while (isActive) {
@@ -598,33 +607,36 @@ class MainActivity : Activity() {
                 }
                 if (frame.isEmpty()) continue
                 val cmd = frame[0].toInt() and 0xFF
-                if (cmd == Ble20Cmd.NOTIFY_DATA) {
-                    handleNotifyData(frame)
-                    continue
-                }
-                val deferred = pendingDeferred
-                val filter = pendingCmdFilter
-                if (deferred != null && (filter == null || filter(cmd))) {
-                    pendingDeferred = null
-                    pendingCmdFilter = null
-                    deferred.complete(frame)
-                } else {
-                    log("[ble20] (ongevraagd frame genegeerd, cmd=0x%02X)".format(cmd))
-                }
+                if (cmd == Ble20Cmd.NOTIFY_DATA) handleNotifyData(frame)
+                else responseFrames.trySend(frame)
             }
         }
     }
 
-    private suspend fun expectFrame(timeoutMs: Long = 5000, matches: ((Int) -> Boolean)? = null): ByteArray {
-        val d = CompletableDeferred<ByteArray>()
-        pendingCmdFilter = matches
-        pendingDeferred = d
-        try {
-            return withTimeout(timeoutMs) { d.await() }
-        } finally {
-            if (pendingDeferred === d) {
-                pendingDeferred = null
-                pendingCmdFilter = null
+    private suspend fun expectFrame(timeoutMs: Long = 5000): ByteArray =
+        withTimeout(timeoutMs) { responseFrames.receive() }
+
+    /**
+     * Zelfde als AlbaClient.start_polling(interval=2.5): leest periodiek
+     * DP_USER_DETECTION_STATUS en DP_ANAL_SHOWER_STATUS. We hebben de
+     * notificaties al aan staan (die geven de waarden sneller door), maar de
+     * wc lijkt een verbinding zonder enig verkeer van onze kant snel op te
+     * geven — deze peiling houdt de sessie bezig, net als de officiële app.
+     */
+    private fun startPolling(g: BluetoothGatt) {
+        pollJob?.cancel()
+        pollJob = scope.launch {
+            while (isActive) {
+                kotlinx.coroutines.delay(2500)
+                try {
+                    val ud = ble20Read(g, DpId.USER_DETECTION_STATUS)
+                    lastUserSitting = (ud.getOrNull(0)?.toInt() ?: 0) != 0
+                    val st = ble20Read(g, DpId.ANAL_SHOWER_STATUS)
+                    lastShowerStatus = (st.getOrNull(0)?.toInt() ?: -1) and 0xFF
+                    runOnUiThread { updateStatusUi() }
+                } catch (e: Exception) {
+                    log("[poll] mislukt: ${e.message}")
+                }
             }
         }
     }
@@ -769,6 +781,7 @@ class MainActivity : Activity() {
         super.onDestroy()
         gatt?.close()
         handshakeGatt?.close()
+        pollJob?.cancel()
         scope.cancel()
     }
 }
